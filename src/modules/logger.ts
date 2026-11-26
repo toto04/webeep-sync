@@ -3,12 +3,30 @@ import fs from "fs/promises"
 import path from "path"
 import { EventEmitter } from "events"
 import { app } from "electron"
+import { formatErrorDetails } from "../util"
 
 const DEV = process.argv.includes("--dev")
-const logFolderPath = path.join(app.getPath("userData"), "app_logs")
+export const logFolderPath = path.join(app.getPath("userData"), "app_logs")
 
 function timeStamp() {
   return new Date().toISOString().substring(0, 19)
+}
+
+function formatLogMessage(message: unknown): string {
+  if (message instanceof Error) {
+    const details = formatErrorDetails(message)
+    const tags = [
+      details.statusCode !== undefined
+        ? `HTTP ${details.statusCode}`
+        : undefined,
+      details.code,
+    ].filter(Boolean)
+    const prefix = tags.length ? `[${tags.join(" ")}] ` : ""
+    return details.stack
+      ? `${prefix}${details.message}\n${details.stack}`
+      : `${prefix}${details.message}`
+  }
+  return String(message)
 }
 
 enum LogLevel {
@@ -22,6 +40,7 @@ class Logger extends EventEmitter {
   logFile: fs.FileHandle | undefined = undefined
   ready = false
   isWriting = false
+  queue: string[] = []
   logLevel: LogLevel
 
   constructor() {
@@ -40,7 +59,7 @@ class Logger extends EventEmitter {
           `${timeStamp()}.log`.replace(/:/g, "."),
         )
         this.logFile = await fs.open(logPath, "w")
-        this.writeToFile(
+        this.queue.unshift(
           `-- WeBeep Sync LOG BEGIN --\nLog Level: ${
             LogLevel[this.logLevel]
           }\n\n`,
@@ -48,6 +67,7 @@ class Logger extends EventEmitter {
 
         this.ready = true
         this.emit("ready")
+        this.drainQueue()
       })
     }
   }
@@ -57,13 +77,20 @@ class Logger extends EventEmitter {
    * insures that no writing operations occour simultaneously and that the file is opened
    * @param str the string to be appended to the log file
    */
-  private async writeToFile(str: string) {
-    if (!this.ready) this.once("ready", () => this.writeToFile(str))
-    if (this.isWriting)
-      this.once("finished_writing", () => this.writeToFile(str))
-    else {
-      this.isWriting = true
-      await this.logFile.write(str + "\n")
+  private writeToFile(str: string) {
+    this.queue.push(str)
+    this.drainQueue()
+  }
+
+  private async drainQueue() {
+    if (!this.ready || this.isWriting || !this.logFile) return
+    this.isWriting = true
+    try {
+      while (this.queue.length > 0) {
+        const line = this.queue.shift()
+        if (line !== undefined) await this.logFile.write(line + "\n")
+      }
+    } finally {
       this.isWriting = false
       this.emit("finished_writing")
     }
@@ -73,8 +100,8 @@ class Logger extends EventEmitter {
     if (this.logLevel < LogLevel.WARN) return
     try {
       const mstr = _module ? ` [${_module}]` : ""
-      const msg = `[${timeStamp()}]${mstr} <WARN> ${String(message)}`
-      if (!this.logFile) console.error(msg)
+      const msg = `[${timeStamp()}]${mstr} <WARN> ${formatLogMessage(message)}`
+      if (DEV) console.error(msg)
       else this.writeToFile(msg)
     } catch (e) {}
   }
@@ -83,8 +110,8 @@ class Logger extends EventEmitter {
     if (this.logLevel < LogLevel.INFO) return
     try {
       const mstr = _module ? ` [${_module}]` : ""
-      const msg = `[${timeStamp()}]${mstr} <INFO> ${String(message)}`
-      if (!this.logFile) console.log(msg)
+      const msg = `[${timeStamp()}]${mstr} <INFO> ${formatLogMessage(message)}`
+      if (DEV) console.log(msg)
       else this.writeToFile(msg)
     } catch (e) {}
   }
@@ -93,8 +120,8 @@ class Logger extends EventEmitter {
     if (this.logLevel < LogLevel.DEBUG) return
     try {
       const mstr = _module ? ` [${_module}]` : ""
-      const msg = `[${timeStamp()}]${mstr} <DBUG> ${String(message)}`
-      if (!this.logFile) console.log(msg)
+      const msg = `[${timeStamp()}]${mstr} <DBUG> ${formatLogMessage(message)}`
+      if (DEV) console.log(msg)
       else this.writeToFile(msg)
     } catch (e) {}
   }

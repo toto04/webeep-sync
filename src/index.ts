@@ -9,11 +9,12 @@ import {
   nativeTheme,
   Notification,
   powerSaveBlocker,
+  shell,
 } from "electron"
 
 import { DownloadState } from "./util"
 
-import { createLogger } from "./modules/logger"
+import { createLogger, logFolderPath } from "./modules/logger"
 import { loginManager } from "./modules/login"
 import { moodleClient, MoodleNotification } from "./modules/moodle"
 import { storeIsReady, store } from "./modules/store"
@@ -98,10 +99,14 @@ if (moodleClient.username) send("username", moodleClient.username)
 
 let sendProgressInterval: NodeJS.Timeout
 
-downloadManager.on("sync", () => send("syncing", true))
-downloadManager.on("stop", result => {
+downloadManager.on("sync", () => {
+  send("syncing", true)
+  send("sync-errors", [])
+})
+downloadManager.on("stop", (result, syncErrors) => {
   clearInterval(sendProgressInterval)
   send("syncing", false)
+  send("sync-errors", syncErrors)
   send("sync-result", result)
 })
 downloadManager.on("state", state => {
@@ -246,16 +251,27 @@ i18n.on("languageChanged", lng =>
 )
 
 let updateAvailable = false
+let autoUpdaterConfigured = false
 
-autoUpdater.setFeedURL({
-  url: `https://update.electronjs.org/toto04/webeep-sync/${process.platform}-${
-    process.arch
-  }/${app.getVersion()}`,
-})
+if (!DEV && process.platform !== "linux") {
+  try {
+    autoUpdater.setFeedURL({
+      url: `https://update.electronjs.org/toto04/webeep-sync/${process.platform}-${
+        process.arch
+      }/${app.getVersion()}`,
+    })
+    autoUpdaterConfigured = true
+  } catch (err) {
+    const { error: updateError } = createLogger("UPDATE")
+    updateError("Failed to configure autoUpdater")
+    updateError(err)
+  }
+}
 
 async function checkForUpdates() {
   await storeIsReady()
   if (
+    autoUpdaterConfigured &&
     !DEV &&
     process.platform !== "linux" &&
     store.data.settings.automaticUpdates
@@ -437,6 +453,11 @@ ipcMain.on(
 
 ipcMain.on("sync-start", e => downloadManager.sync())
 ipcMain.on("sync-stop", e => downloadManager.stop())
+ipcMain.handle("get-last-sync-errors", () => downloadManager.lastSyncErrors)
+ipcMain.handle("open-logs-folder", async () => {
+  await fs.mkdir(logFolderPath, { recursive: true })
+  await shell.openPath(logFolderPath)
+})
 
 ipcMain.on("sync-settings", async e => {
   await storeIsReady()
