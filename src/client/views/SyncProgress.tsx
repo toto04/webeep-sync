@@ -3,9 +3,10 @@ import { ipcRenderer } from "electron"
 import React, { FC, useContext, useEffect, useState } from "react"
 import { useTranslation } from "react-i18next"
 
-import { DownloadState, SyncResult } from "../../util"
+import { DownloadState, SyncErrorItem, SyncResult } from "../../util"
 import { NewFilesList, Progress } from "../../modules/download"
 import { NewFilesModal } from "./NewFilesModal"
+import { SyncErrorsModal } from "./SyncErrorsModal"
 import { LoginContext } from "../LoginContext"
 import { SyncProgressWrap } from "../components/SyncProgressWrap"
 
@@ -25,17 +26,24 @@ export const SyncProgress: FC = props => {
     DownloadState.idle,
   )
   const [syncResult, setSyncResult] = useState<SyncResult>()
+  const [syncErrors, setSyncErrors] = useState<SyncErrorItem[]>([])
 
   const [viewingFiles, setViewingFiles] = useState(false)
   const [newFilesList, setNewFilesList] = useState<NewFilesList>()
   const [viewingPrevFiles, setViewingPrevFiles] = useState(false)
   const [prevNewFilesList, setPrevNewFilesList] = useState<NewFilesList>()
+  const [viewingErrors, setViewingErrors] = useState(false)
 
   useEffect(() => {
     ipcRenderer
       .invoke("get-previously-synced-items")
       .then((files: NewFilesList) => {
         setPrevNewFilesList(files)
+      })
+    ipcRenderer
+      .invoke("get-last-sync-errors")
+      .then((errors: SyncErrorItem[]) => {
+        if (errors?.length) setSyncErrors(errors)
       })
 
     ipcRenderer.on("progress", (e, progress: Progress) => setProgress(progress))
@@ -48,6 +56,10 @@ export const SyncProgress: FC = props => {
     ipcRenderer.on("new-files", (e, files: NewFilesList) =>
       setNewFilesList(files),
     )
+    ipcRenderer.on("sync-errors", (e, errors: SyncErrorItem[]) => {
+      setSyncErrors(errors ?? [])
+      if (!errors?.length) setViewingErrors(false)
+    })
   }, [])
 
   let numfiles = 0
@@ -71,7 +83,31 @@ export const SyncProgress: FC = props => {
         // otherwise, show an error when the syncresult is not success, or the success msg
         elem = (
           <div className="sync-progress-idle">
-            {syncResult === SyncResult.success && numfiles !== 0 ? (
+            {syncResult === SyncResult.success && syncErrors.length > 0 ? (
+              <div className="new-files">
+                <h3 className="warning">
+                  {numfiles !== 0
+                    ? t("newFilesWithErrors", { count: numfiles })
+                    : t("syncedWithErrors", { count: syncErrors.length })}
+                </h3>
+                <div className="sync-result-actions">
+                  {numfiles !== 0 ? (
+                    <button
+                      className="confirm-button"
+                      onClick={() => setViewingFiles(true)}
+                    >
+                      {t("viewFiles")}
+                    </button>
+                  ) : undefined}
+                  <button
+                    className="discard-button"
+                    onClick={() => setViewingErrors(true)}
+                  >
+                    {t("viewErrors")}
+                  </button>
+                </div>
+              </div>
+            ) : syncResult === SyncResult.success && numfiles !== 0 ? (
               <div className="new-files">
                 <h3>{t("newFiles", { count: numfiles })}</h3>
                 <button
@@ -83,9 +119,19 @@ export const SyncProgress: FC = props => {
                 </button>
               </div>
             ) : (
-              <h3 className={syncResult ? "error" : undefined}>
-                {t(`resultMessage.${SyncResult[syncResult]}`)}
-              </h3>
+              <div className="new-files">
+                <h3 className={syncResult ? "error" : undefined}>
+                  {t(`resultMessage.${SyncResult[syncResult]}`)}
+                </h3>
+                {syncErrors.length > 0 ? (
+                  <button
+                    className="discard-button"
+                    onClick={() => setViewingErrors(true)}
+                  >
+                    {t("viewErrors")}
+                  </button>
+                ) : undefined}
+              </div>
             )}
           </div>
         )
@@ -150,6 +196,12 @@ export const SyncProgress: FC = props => {
         <NewFilesModal
           files={prevNewFilesList}
           onClose={() => setViewingPrevFiles(false)}
+        />
+      ) : undefined}
+      {viewingErrors && syncErrors.length > 0 ? (
+        <SyncErrorsModal
+          errors={syncErrors}
+          onClose={() => setViewingErrors(false)}
         />
       ) : undefined}
     </div>

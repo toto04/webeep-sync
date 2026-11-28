@@ -45,6 +45,11 @@
     "prevNewFiles_one": "{{count}} new file downloaded in background",
     "prevNewFiles_other": "{{count}} new files downloaded in background",
     "viewFiles": "View files",
+    "viewErrors": "Error details",
+    "syncedWithErrors_one": "Sync completed with {{count}} error",
+    "syncedWithErrors_other": "Sync completed with {{count}} errors",
+    "newFilesWithErrors_one": "{{count}} new file downloaded (with errors)",
+    "newFilesWithErrors_other": "{{count}} new files downloaded (with errors)",
     "resultMessage": {
       "success": "Everything is up to date!",
       "stopped": "Sync aborted",
@@ -64,6 +69,19 @@
     "newFiles_other": "{{count}} new files downloaded",
     "reveal": "Reveal",
     "open": "Open"
+  },
+  "syncErrors": {
+    "title_one": "{{count}} sync error",
+    "title_other": "{{count}} sync errors",
+    "scope": {
+      "course": "Course",
+      "file": "File",
+      "sync": "Sync"
+    },
+    "technicalDetails": "Technical details",
+    "copyDetails": "Copy details",
+    "copied": "Copied!",
+    "openLogs": "Open logs folder"
   },
   "settings": {
     "settings": "Settings",

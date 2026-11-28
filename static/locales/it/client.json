@@ -45,6 +45,11 @@
     "prevNewFiles_one": "{{count}} nuovo file scaricato in background",
     "prevNewFiles_other": "{{count}} nuovi file scaricati in background",
     "viewFiles": "Mostra i file",
+    "viewErrors": "Dettagli errori",
+    "syncedWithErrors_one": "Sincronizzazione completata con {{count}} errore",
+    "syncedWithErrors_other": "Sincronizzazione completata con {{count}} errori",
+    "newFilesWithErrors_one": "{{count}} nuovo file scaricato (con errori)",
+    "newFilesWithErrors_other": "{{count}} nuovi file scaricati (con errori)",
     "resultMessage": {
       "success": "Tutto sincronizzato!",
       "stopped": "Sincronizzazione annullata",
@@ -64,6 +69,19 @@
     "newFiles_other": "{{count}} nuovi file scaricati",
     "reveal": "Mostra",
     "open": "Apri"
+  },
+  "syncErrors": {
+    "title_one": "{{count}} errore durante la sincronizzazione",
+    "title_other": "{{count}} errori durante la sincronizzazione",
+    "scope": {
+      "course": "Corso",
+      "file": "File",
+      "sync": "Sync"
+    },
+    "technicalDetails": "Dettagli tecnici",
+    "copyDetails": "Copia dettagli",
+    "copied": "Copiato!",
+    "openLogs": "Apri cartella log"
   },
   "settings": {
     "settings": "Impostazioni",

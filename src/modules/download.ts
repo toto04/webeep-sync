@@ -3,16 +3,59 @@ import fs from "fs/promises"
 import { createWriteStream } from "fs"
 import stream from "stream/promises"
 import { EventEmitter } from "events"
-import got, { HTTPError } from "got"
+import got from "got"
 
 import { createLogger } from "./logger"
 import { FileInfo, moodleClient } from "./moodle"
 import { storeIsReady, store } from "./store"
 import { loginManager } from "./login"
 
-import { DownloadState, SyncResult } from "../util"
+import {
+  DownloadState,
+  SyncErrorItem,
+  SyncResult,
+  appendTokenToUrl,
+  formatErrorDetails,
+} from "../util"
 
 const { log, error, debug } = createLogger("DownloadManager")
+
+const FATAL_NETWORK_CODES = new Set([
+  "ENOTFOUND",
+  "ENETUNREACH",
+  "EHOSTUNREACH",
+  "ECONNREFUSED",
+  "EAI_AGAIN",
+])
+
+function getErrorCode(err: unknown): string | undefined {
+  if (!err || typeof err !== "object") return undefined
+  const code = (err as { code?: unknown }).code
+  return typeof code === "string" ? code : undefined
+}
+
+function getHttpStatusCode(err: unknown): number | undefined {
+  if (!err || typeof err !== "object") return undefined
+  const status = (err as { response?: { statusCode?: unknown } }).response
+    ?.statusCode
+  return typeof status === "number" ? status : undefined
+}
+
+function isFatalNetworkError(err: unknown): boolean {
+  const code = getErrorCode(err)
+  return code ? FATAL_NETWORK_CODES.has(code) : false
+}
+
+function isConnectivityOrServerError(err: unknown): boolean {
+  if (!err || typeof err !== "object") return false
+  const name = (err as { name?: unknown }).name
+  if (name === "RequestError" || name === "TimeoutError") return true
+  if (name === "HTTPError") {
+    const status = getHttpStatusCode(err)
+    return status !== undefined && status >= 500
+  }
+  return false
+}
 
 export interface FileProgress {
   filename: string
@@ -38,15 +81,25 @@ export type NewFilesList = {
 
 // just use this error to encapsulate all errors that can happen while writing a file to disk
 class FSError extends Error {
-  constructor() {
-    super()
+  originalError: unknown
+  filePath?: string
+
+  constructor(originalError?: unknown, filePath?: string) {
+    const details = formatErrorDetails(originalError)
+    super(details.message)
     this.name = "FSError"
+    this.originalError = originalError
+    this.filePath = filePath
+    if (details.stack) this.stack = details.stack
   }
 }
 
 export declare interface DownloadManager {
   on(event: "sync", listener: () => void): this
-  on(event: "stop", listener: (result: SyncResult) => void): this
+  on(
+    event: "stop",
+    listener: (result: SyncResult, errors: SyncErrorItem[]) => void,
+  ): this
   on(event: "state", listener: (state: DownloadState) => void): this
   on(event: "new-files", listener: (files: NewFilesList) => void): this
 }
@@ -54,6 +107,7 @@ export declare interface DownloadManager {
 export class DownloadManager extends EventEmitter {
   private stopped = false
   syncing = false
+  lastSyncErrors: SyncErrorItem[] = []
 
   private total = 0 // total to be downloaded
   private totalUntilNow = 0 // size of all completed downloads
@@ -129,6 +183,7 @@ export class DownloadManager extends EventEmitter {
     if (this.syncing) return false
     log("started syncing")
     this.syncing = true
+    this.lastSyncErrors = []
     this.emit("sync")
 
     const result = await this._sync()
@@ -141,7 +196,7 @@ export class DownloadManager extends EventEmitter {
     }
     this.syncing = false
     this.updateState(DownloadState.idle)
-    this.emit("stop", result)
+    this.emit("stop", result, this.lastSyncErrors)
     return result === SyncResult.success
   }
 
@@ -155,8 +210,9 @@ export class DownloadManager extends EventEmitter {
     await storeIsReady() // just to be sure that the settings are initialized
     const { downloadPath } = store.data.settings
     this.stopped = false
+    const syncErrors = this.lastSyncErrors
     try {
-      const files = await this.getFilesToDownload()
+      const files = await this.getFilesToDownload(syncErrors)
 
       this.updateState(DownloadState.downloading)
       const newFilesList: NewFilesList = {}
@@ -164,24 +220,31 @@ export class DownloadManager extends EventEmitter {
       this.total = files.reduce((tot, f) => tot + f.filesize, 0)
       this.totalUntilNow = 0
 
+      let succeededFiles = 0
+      const totalQueuedFiles = files.length
+      const fileRawErrors: unknown[] = []
+      const retriedEisdir = new WeakSet<FileInfo>()
+
+      const removeCurrentDownload = (
+        download: (typeof this.currentDownloads)[number],
+      ) => {
+        const idx = this.currentDownloads.indexOf(download)
+        if (idx !== -1) this.currentDownloads.splice(idx, 1)
+      }
+
       // this function gets called recursively each time to download a new file
       const pushNewRequest = async () => {
         if (this.stopped) return
-        const file = files.pop() // pop a file from the list,
+        const file = files.pop() // pop a file from the list
+        if (!file) return
 
         const fullpath = path.join(file.filepath, file.filename)
         const absolutePath = path.join(downloadPath, fullpath)
-
-        // make the request to get the file
-        const reqAc = new AbortController()
-        const request = got.stream(file.fileurl, {
-          searchParams: {
-            token: loginManager.token, // for some god forsaken reason it's token and not wstoken
-          },
-        })
+        const tempPath = `${absolutePath}.part`
 
         // prepare the download object, this is what will be pushed in the current downloads
         // to keep track of the progress
+        const reqAc = new AbortController()
         const download: (typeof this.currentDownloads)[number] = {
           cancel: () => reqAc.abort(),
           progress: {
@@ -193,67 +256,91 @@ export class DownloadManager extends EventEmitter {
         }
         this.currentDownloads.push(download)
 
-        request.on("downloadProgress", ({ transferred }) => {
-          // update the download object on each chunk
-          download.progress.downloaded = transferred
-        })
-
         try {
           await fs.mkdir(path.dirname(absolutePath), { recursive: true })
-          await stream.pipeline(request, createWriteStream(absolutePath), {
+          const fileUrl = appendTokenToUrl(file.fileurl, loginManager.token)
+          const request = got.stream(fileUrl, {
+            timeout: {
+              connect: 15000,
+              response: 30000,
+              socket: 30000,
+            },
+          })
+
+          request.on("downloadProgress", ({ transferred }) => {
+            // update the download object on each chunk
+            download.progress.downloaded = transferred
+          })
+
+          await stream.pipeline(request, createWriteStream(tempPath), {
             signal: reqAc.signal,
           })
           await fs.utimes(
-            absolutePath,
+            tempPath,
             new Date(),
             new Date(file.timemodified * 1000),
           )
+          await fs.rename(tempPath, absolutePath)
         } catch (e) {
-          // 404 error handling: skip missing files on the server
-          if (
-            e.name === "HTTPError" &&
-            (e as HTTPError).response?.statusCode === 404
-          ) {
-            error(`Ignored missing file (404 Not Found): ${fullpath}`)
+          await fs.rm(tempPath, { force: true }).catch((): void => undefined)
+          removeCurrentDownload(download)
 
-            // remove the empty file that might have been created on disk
-            await fs.rm(absolutePath, { force: true }).catch(() => {})
+          const errName = (e as { name?: unknown })?.name
+          const errCode = getErrorCode(e)
 
-            // remove from current downloads and proceed with the next file
-            const idx = this.currentDownloads.indexOf(download)
-            if (idx !== -1) this.currentDownloads.splice(idx, 1)
-
-            if (files.length) await pushNewRequest()
-            return // exit gracefully without crashing the sync process
+          if (errName === "AbortError" || errName === "CancelError") {
+            debug(`Cancelled request for file ${fullpath}`)
+            throw e
           }
 
-          switch (e.name) {
-            case "AbortError":
-              debug(`Cancelled request for file ${fullpath}`)
-              throw e
-            case "RequestError":
-            case "HTTPError":
-            case "TimeoutError":
-              throw e
-          }
-
-          if (e.code === "EISDIR") {
-            try {
-              await fs.rm(e.path, { recursive: true, force: true })
-              files.push(file) // this download should really be tried again
-              return
-            } catch (e) {
-              error("\n")
-              error(
-                "Error while removing a folder that shouldnt exist! That shouldn't happen :c",
-              )
-              error(
-                "If you see this error just manually delete the download folder",
-              )
-              error(e)
-              error(`Path: ${e.path}`)
-              error("\n")
+          if (errCode === "EISDIR") {
+            const errPath = (e as { path?: string }).path ?? absolutePath
+            if (!retriedEisdir.has(file)) {
+              try {
+                retriedEisdir.add(file)
+                await fs.rm(errPath, { recursive: true, force: true })
+                files.push(file) // this download should really be tried again
+                if (files.length) await pushNewRequest()
+                return
+              } catch (rmErr) {
+                error("\n")
+                error(
+                  "Error while removing a folder that shouldnt exist! That shouldn't happen :c",
+                )
+                error(
+                  "If you see this error just manually delete the download folder",
+                )
+                error(rmErr)
+                error(`Path: ${errPath}`)
+                error("\n")
+              }
             }
+          }
+
+          if (
+            errName === "HTTPError" ||
+            errName === "RequestError" ||
+            errName === "TimeoutError" ||
+            errCode === "ERR_INVALID_URL"
+          ) {
+            const details = formatErrorDetails(e)
+            error(`Failed to download file "${fullpath}": ${details.message}`)
+            error(e)
+            syncErrors.push({
+              scope: "file",
+              course: file.coursename,
+              file: fullpath,
+              ...details,
+            })
+
+            if (isFatalNetworkError(e)) {
+              throw e
+            }
+
+            fileRawErrors.push(e)
+            this.total = Math.max(0, this.total - file.filesize)
+            if (files.length) await pushNewRequest()
+            return
           }
 
           // yes i know, i catch an error just to throw it, but this way anything that
@@ -262,9 +349,10 @@ export class DownloadManager extends EventEmitter {
           error("An error occured while writing a file to disk:")
           error(`Current state: ${DownloadState[this.currentState]}`)
           error(e)
-          throw new FSError() // unifies all possible errors to an FSError
+          throw new FSError(e, fullpath) // unifies all possible errors to an FSError
         }
 
+        succeededFiles++
         if (!newFilesList[file.coursename]) newFilesList[file.coursename] = []
         newFilesList[file.coursename].push({
           filename: file.filename,
@@ -274,8 +362,7 @@ export class DownloadManager extends EventEmitter {
         })
 
         this.totalUntilNow += file.filesize
-        const idx = this.currentDownloads.indexOf(download)
-        if (idx !== -1) this.currentDownloads.splice(idx, 1)
+        removeCurrentDownload(download)
         if (files.length) await pushNewRequest()
       }
 
@@ -298,9 +385,18 @@ export class DownloadManager extends EventEmitter {
       // completed
       await Promise.all(requests)
 
+      if (this.stopped) return SyncResult.stopped
+
       this.emit("new-files", newFilesList)
 
-      if (this.stopped) return SyncResult.stopped
+      if (
+        totalQueuedFiles > 0 &&
+        succeededFiles === 0 &&
+        fileRawErrors.length > 0 &&
+        fileRawErrors.every(isConnectivityOrServerError)
+      ) {
+        return SyncResult.networkError
+      }
       return SyncResult.success
     } catch (e) {
       // other request chains other than the one which threw the error need to be stopped
@@ -313,15 +409,36 @@ export class DownloadManager extends EventEmitter {
         case "RequestError":
         case "HTTPError":
         case "TimeoutError":
+          error(
+            `Sync failed with ${e.name} in state ${DownloadState[this.currentState]}:`,
+          )
+          error(e)
+          if (this.lastSyncErrors.length === 0) {
+            this.lastSyncErrors.push({
+              scope: "sync",
+              ...formatErrorDetails(e),
+            })
+          }
           return SyncResult.networkError
 
         case "FSError":
+          this.lastSyncErrors.push({
+            scope: "file",
+            file: (e as FSError).filePath,
+            ...formatErrorDetails((e as FSError).originalError ?? e),
+          })
           return SyncResult.fsError
 
         default:
           error("An unkown error occured on a sync attempt:")
           error(`Current state: ${DownloadState[this.currentState]}`)
           error(e)
+          if (this.lastSyncErrors.length === 0) {
+            this.lastSyncErrors.push({
+              scope: "sync",
+              ...formatErrorDetails(e),
+            })
+          }
           return SyncResult.unknownError
       }
     }
@@ -350,7 +467,7 @@ export class DownloadManager extends EventEmitter {
    * already been synced.
    * @returns A promise that resolves to an array of FileInfos with the files that need to be downloaded
    */
-  async getFilesToDownload(): Promise<FileInfo[]> {
+  async getFilesToDownload(errors: SyncErrorItem[] = []): Promise<FileInfo[]> {
     this.updateState(DownloadState.fetchingCourses)
     const cs = await moodleClient.getCoursesWithoutCache()
 
@@ -360,11 +477,54 @@ export class DownloadManager extends EventEmitter {
 
     this.updateState(DownloadState.fetchingFiles)
 
-    // get files for all courses in parallel, otherwise it takes a shit ton of time
-    const syncableCourses = cs.filter(c => courses[c.id].shouldSync)
-    const courseFiles = await Promise.all(
-      syncableCourses.map(c => moodleClient.getFileInfos(c)),
+    const syncableCourses = cs.filter(c => courses[c.id]?.shouldSync)
+    const courseFiles: FileInfo[][] = []
+    const courseRawErrors: unknown[] = []
+    let succeededCourses = 0
+
+    const maxWorkers = Math.max(
+      1,
+      Math.min(store.data.settings.maxConcurrentDownloads || 5, 5),
     )
+    const workerCount = Math.min(maxWorkers, syncableCourses.length)
+    let nextIndex = 0
+
+    const courseWorker = async () => {
+      while (nextIndex < syncableCourses.length) {
+        if (this.stopped) return
+        const course = syncableCourses[nextIndex++]
+        try {
+          const files = await moodleClient.getFileInfos(course)
+          courseFiles.push(files)
+          succeededCourses++
+        } catch (e) {
+          const details = formatErrorDetails(e)
+          error(
+            `Failed to fetch files for course "${course.name}" (id ${course.id}): ${details.message}`,
+          )
+          error(e)
+          errors.push({
+            scope: "course",
+            course: course.name,
+            ...details,
+          })
+          courseRawErrors.push(e)
+        }
+      }
+    }
+
+    await Promise.all(Array.from({ length: workerCount }, () => courseWorker()))
+
+    if (this.stopped) return []
+
+    if (
+      syncableCourses.length > 0 &&
+      succeededCourses === 0 &&
+      courseRawErrors.length > 0 &&
+      courseRawErrors.every(isConnectivityOrServerError)
+    ) {
+      throw courseRawErrors[0]
+    }
 
     // honestly, this takes around 20ms total, it's not even worth to do in parallel
     for (const files of courseFiles)

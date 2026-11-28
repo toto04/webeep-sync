@@ -572,7 +572,7 @@ $modal-anim-time: 0.15s;
 .sync-progress {
   display: flex;
   flex-direction: column;
-  height: 130px;
+  min-height: 130px;
 
   .sync-progress-idle {
     display: flex;
@@ -588,6 +588,12 @@ $modal-anim-time: 0.15s;
       flex-direction: column;
       gap: 8px;
     }
+    .sync-result-actions {
+      display: flex;
+      gap: 8px;
+      align-items: center;
+      justify-content: center;
+    }
     h3 {
       max-width: 450px;
       text-align: center;
@@ -596,6 +602,12 @@ $modal-anim-time: 0.15s;
         border-radius: 8px;
         background-color: $very-light-gray;
         color: $danger;
+      }
+      &.warning {
+        padding: 8px;
+        border-radius: 8px;
+        background-color: $very-light-gray;
+        color: $warning;
       }
     }
   }
@@ -919,6 +931,100 @@ $modal-anim-time: 0.15s;
   }
 }
 
+.sync-errors-modal {
+  padding: 10px;
+  padding-top: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  box-sizing: border-box;
+  width: 540px;
+  max-width: 85vw;
+
+  .sync-errors-list {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    max-height: 220px;
+    overflow-y: auto;
+  }
+
+  .sync-error-item {
+    background-color: white;
+    border-radius: 6px;
+    padding: 8px;
+    border-left: 3px solid $danger;
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    font-size: 0.9em;
+  }
+
+  .sync-error-header {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+  }
+
+  .sync-error-badge {
+    background-color: $danger;
+    color: white;
+    font-size: 0.75em;
+    font-weight: bold;
+    padding: 1px 6px;
+    border-radius: 4px;
+  }
+
+  .sync-error-course {
+    font-family: "Poppins", sans-serif;
+    font-weight: bold;
+  }
+
+  .sync-error-file {
+    font-size: 0.85em;
+    opacity: 0.8;
+    word-break: break-word;
+  }
+
+  .sync-error-message {
+    user-select: text;
+    word-break: break-word;
+  }
+
+  .sync-errors-technical {
+    background-color: white;
+    border-radius: 6px;
+    padding: 8px;
+    font-size: 0.85em;
+    summary {
+      cursor: pointer;
+      font-weight: bold;
+    }
+    pre {
+      margin: 8px 0 0;
+      padding: 8px;
+      border-radius: 4px;
+      background-color: $almost-white;
+      max-height: 180px;
+      overflow: auto;
+      white-space: pre-wrap;
+      word-break: break-word;
+      user-select: text;
+      font-size: 0.85em;
+    }
+  }
+
+  .sync-errors-actions {
+    display: flex;
+    justify-content: flex-end;
+    gap: 8px;
+    button {
+      margin: 0;
+    }
+  }
+}
+
 .settings {
   padding: 10px;
   padding-top: 0px;
@@ -1114,8 +1220,20 @@ $modal-anim-time: 0.15s;
       border-color: $very-dark-gray;
     }
   }
-  .sync-progress .sync-progress-idle h3.error {
-    background-color: $very-dark-gray;
+  .sync-progress .sync-progress-idle h3 {
+    &.error,
+    &.warning {
+      background-color: $very-dark-gray;
+    }
+  }
+  .sync-errors-modal {
+    .sync-error-item,
+    .sync-errors-technical {
+      background-color: $almost-black;
+    }
+    .sync-errors-technical pre {
+      background-color: $very-dark-gray;
+    }
   }
   .new-files-modal {
     background-color: $very-dark-gray;

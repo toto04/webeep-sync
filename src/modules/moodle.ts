@@ -6,7 +6,19 @@ import { loginManager } from "./login"
 import { storeIsReady, store } from "./store"
 import { generateUID, sanitizePath } from "../util"
 
-const { log, debug } = createLogger("MoodleClient")
+const { log, debug, error } = createLogger("MoodleClient")
+
+export class MoodleAPIError extends Error {
+  errorcode: string
+  exception?: string
+
+  constructor(message: string, errorcode: string, exception?: string) {
+    super(message)
+    this.name = "MoodleAPIError"
+    this.errorcode = errorcode
+    this.exception = exception
+  }
+}
 
 /** module name to be excluded from file search to prevent download of junk */
 export const EXCLUDED_MODNAMES = [
@@ -163,23 +175,57 @@ export class MoodleClient extends EventEmitter {
         },
       )
       const parsed = JSON.parse(res.body)
-      if (parsed.errorcode === "invalidtoken") {
+      if (parsed?.errorcode === "invalidtoken") {
         debug(`Invalid token on call [${callUID}], requesting new token`)
         const logged = await loginManager.createLoginWindow()
         if (logged)
           return await this.call(wsfunction, data, catchNetworkError, callUID)
+        throw new MoodleAPIError(
+          parsed.message ?? "Invalid token",
+          parsed.errorcode,
+          parsed.exception,
+        )
+      } else if (
+        parsed &&
+        typeof parsed === "object" &&
+        !Array.isArray(parsed) &&
+        (parsed.exception || parsed.errorcode)
+      ) {
+        this.setConnected(true)
+        const apiErr = new MoodleAPIError(
+          parsed.message ??
+            `Moodle API error (${parsed.errorcode ?? parsed.exception})`,
+          parsed.errorcode ?? "moodle_error",
+          parsed.exception,
+        )
+        error(`API error on call [${callUID}] (${wsfunction}):`)
+        error(apiErr)
+        throw apiErr
       } else {
         this.setConnected(true)
         debug(`API call [${callUID}] success`)
         return parsed
       }
     } catch (e) {
-      delete e.timings // useless info to log
-      debug(
-        `Network error on call [${callUID}], catching: ${catchNetworkError}`,
-      )
-      debug(e)
-      this.setConnected(false)
+      if (e instanceof MoodleAPIError) throw e
+      if (e && typeof e === "object" && "timings" in e) delete e.timings // useless info to log
+      const statusCode = (e as { response?: { statusCode?: number } })?.response
+        ?.statusCode
+      const isClientHttpError =
+        (e as { name?: string })?.name === "HTTPError" &&
+        typeof statusCode === "number" &&
+        statusCode >= 400 &&
+        statusCode < 500
+      if (catchNetworkError) {
+        debug(
+          `Network error on call [${callUID}], catching: ${catchNetworkError}`,
+        )
+        debug(e)
+      } else {
+        error(`API call [${callUID}] (${wsfunction}) failed:`)
+        error(e)
+      }
+      if (!isClientHttpError) this.setConnected(false)
       if (catchNetworkError) {
         return await new Promise((resolve, reject) => {
           const tryConnection = async () => {
@@ -295,9 +341,18 @@ export class MoodleClient extends EventEmitter {
       { courseid: course.id },
       false,
     )
+    if (!Array.isArray(contents)) {
+      throw new MoodleAPIError(
+        `Unexpected response for course ${course.name} (${course.id})`,
+        "invalid_response",
+      )
+    }
+
     const files: FileInfo[] = []
 
     for (const contentGroup of contents) {
+      if (!contentGroup?.modules) continue
+      const groupName = contentGroup.name ?? ""
       for (const module of contentGroup.modules) {
         const { name: modulename, contents, modname } = module
 
@@ -306,7 +361,7 @@ export class MoodleClient extends EventEmitter {
         if (!contents) continue
 
         for (const file of contents) {
-          if (file.type !== "file") continue // only add files to the download (duh)
+          if (file.type !== "file" || !file.fileurl) continue // only add files to the download (duh)
 
           let {
             filename,
@@ -331,9 +386,9 @@ export class MoodleClient extends EventEmitter {
 
           // if the contentgroup is 'Materiali' or similar, do not create a subfolder, as many courses
           // use it as the only folder with downloadable contents
-          filepath = contentGroup.name.toLowerCase().includes("material")
+          filepath = groupName.toLowerCase().includes("material")
             ? filepath
-            : path.join(contentGroup.name, filepath)
+            : path.join(groupName, filepath)
 
           filepath = path.join(course.name, filepath)
 
